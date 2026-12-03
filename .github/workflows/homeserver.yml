@@ -1,0 +1,206 @@
+# Eigenes Image für den Homeserver (smint86/homeserver): neueste Version von wez/govee2mqtt plus unser Fix
+# „Szenen zuerst lokal“ (homeserver/lan-first.patch, Upstream-Issue wez/govee2mqtt#753).
+#
+# Läuft wöchentlich, von Hand und bei Änderungen an homeserver/ oder dieser Datei. Baut nur, wenn es das
+# Image-Tag noch nicht gibt. Tag = Datum der Upstream-Version + Stand des Patches (homeserver/PATCH-STAND),
+# z. B. 2026.03.25.1 – rein numerisch, damit Dependabot im Repo homeserver neue Versionen vorschlägt.
+#
+# Schlägt fehl (GitHub schickt eine Mail), wenn
+#   - der Patch nicht mehr passt (Upstream hat die Stelle geändert): Patch neu machen, PATCH-STAND erhöhen;
+#   - der Fix schon in der Upstream-Version steckt: im Repo homeserver auf ghcr.io/wez/govee2mqtt zurückstellen
+#     und diesen Fork löschen;
+#   - es das Tag schon gibt, aber mit anderer Upstream-Version oder anderem Patch: PATCH-STAND erhöhen.
+# Kein Schritt hier schiebt Branches; Upstream-Code wird nur ausgecheckt, gebaut und als Image veröffentlicht.
+name: Homeserver-Image
+
+on:
+  schedule:
+    # Sonntag 3:17 UTC, vor Dependabot im Repo homeserver (montags 6:00 Uhr Berlin)
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+  push:
+    branches: [homeserver]
+    paths:
+      - "homeserver/**"
+      - ".github/workflows/homeserver.yml"
+
+permissions: {}
+
+concurrency:
+  group: homeserver-image
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: wez/govee2mqtt
+  IMAGE: ghcr.io/smint86/govee2mqtt
+
+jobs:
+  image:
+    # Nur vom Branch homeserver veröffentlichen, nie aus einem Arbeitsstand
+    if: github.ref == 'refs/heads/homeserver'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      # actions: write nur für „Zeitplan wach halten“
+      actions: write
+      contents: read
+      packages: write
+    steps:
+      # GitHub schaltet Zeitpläne in Forks nach 60 Tagen ohne Commit ab. Jeder Lauf schaltet ihn wieder ein.
+      - name: Zeitplan wach halten
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/homeserver.yml/enable"
+
+      - name: Steuerdateien (Branch homeserver)
+        uses: actions/checkout@v6
+        with:
+          path: steuerung
+          persist-credentials: false
+
+      - name: Neueste Upstream-Version und Image-Tag
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Neueste Version nach Datum des Commits, nicht nach Name (an einem Tag gibt es mitunter zwei Tags).
+          git init -q tags && cd tags
+          git fetch -q --filter=blob:none --no-tags "https://github.com/$UPSTREAM.git" 'refs/tags/20*:refs/tags/20*'
+          basis=$(git for-each-ref --sort=-creatordate --format='%(refname:short)' 'refs/tags/20*' \
+                  | { grep -E '^20[0-9]{2}\.[0-9]{2}\.[0-9]{2}-[0-9a-f]+$' || true; } | head -1)
+          cd ..
+          [ -n "$basis" ] || { echo "::error::Keine Upstream-Version gefunden"; exit 1; }
+          stand=$(tr -d '[:space:]' < steuerung/homeserver/PATCH-STAND)
+          [[ "$stand" =~ ^[0-9]+$ ]] || { echo "::error::homeserver/PATCH-STAND ist keine Zahl: $stand"; exit 1; }
+          patch_sha=$(sha256sum steuerung/homeserver/lan-first.patch | cut -d' ' -f1)
+          tag="${basis%%-*}.$stand"
+          {
+            echo "basis=$basis"
+            echo "stand=$stand"
+            echo "tag=$tag"
+            echo "patch_sha=$patch_sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream $basis, Patch-Stand $stand → $IMAGE:$tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gibt es das Image schon?
+        id: da
+        shell: bash
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          BASIS: ${{ steps.v.outputs.basis }}
+          PATCH_SHA: ${{ steps.v.outputs.patch_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          if out=$(skopeo inspect --creds "$GITHUB_ACTOR:$GH_TOKEN" "docker://$IMAGE:$TAG" 2>&1); then
+            alt_basis=$(jq -r '.Labels["de.smint86.homeserver.basis"] // ""' <<< "$out")
+            alt_sha=$(jq -r '.Labels["de.smint86.homeserver.patch-sha256"] // ""' <<< "$out")
+            if [ "$alt_basis" != "$BASIS" ] || [ "$alt_sha" != "$PATCH_SHA" ]; then
+              echo "::error::$IMAGE:$TAG gibt es schon, aber aus $alt_basis mit Patch $alt_sha (jetzt $BASIS, $PATCH_SHA). homeserver/PATCH-STAND erhöhen."
+              exit 1
+            fi
+            echo "schon=1" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:$TAG gibt es schon – nichts zu bauen." >> "$GITHUB_STEP_SUMMARY"
+          elif grep -qiE 'manifest unknown|name unknown|not found' <<< "$out"; then
+            echo "schon=0" >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'denied|unauthorized|403' <<< "$out"; then
+            # ghcr.io antwortet so auch, solange es das Paket noch gar nicht gibt (erster Bau).
+            # Fehlt wirklich das Recht, scheitert später das Veröffentlichen laut.
+            echo "::warning::$IMAGE nicht abfragbar ($out) – baue neu."
+            echo "schon=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Abfrage von $IMAGE:$TAG fehlgeschlagen: $out"
+            exit 1
+          fi
+
+      - name: Upstream-Version auschecken
+        if: steps.da.outputs.schon == '0'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/${{ steps.v.outputs.basis }}
+          path: src
+          # Ganze Geschichte, damit git apply -3 auch bei verschobenen Zeilen passt
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fix anwenden
+        if: steps.da.outputs.schon == '0'
+        shell: bash
+        working-directory: src
+        env:
+          BASIS: ${{ steps.v.outputs.basis }}
+          STAND: ${{ steps.v.outputs.stand }}
+        run: |
+          set -euo pipefail
+          p=../steuerung/homeserver/lan-first.patch
+          schon_drin() {
+            echo "::error::Der Fix „Szenen zuerst lokal“ (wez/govee2mqtt#753) steckt schon in $BASIS. Im Repo homeserver auf ghcr.io/wez/govee2mqtt:$BASIS zurückstellen (GOVEE_PREFER_LAN_SCENES bleibt) und den Fork löschen."
+            exit 1
+          }
+          if grep -rq GOVEE_PREFER_LAN_SCENES src; then
+            schon_drin
+          elif git apply --check "$p"; then
+            git apply "$p"
+          elif git apply --check -R "$p"; then
+            schon_drin
+          elif git apply -3 "$p"; then
+            echo "::warning::Patch passt nur per Drei-Wege-Abgleich auf $BASIS. Bei Gelegenheit neu machen (homeserver/README.md)."
+          else
+            echo "::error::homeserver/lan-first.patch passt nicht auf $BASIS – Patch neu machen und PATCH-STAND erhöhen (homeserver/README.md)."
+            exit 1
+          fi
+          n=$(grep -c 'fn has_inline_platform_scene' src/service/device.rs || true)
+          [ "$n" = 1 ] || { echo "::error::Patch auf $BASIS doppelt oder unvollständig angewendet ($n×). Patch neu machen."; exit 1; }
+          git --no-pager diff --stat HEAD
+          # Versionsangabe im Programm (build.rs liest .tag)
+          echo "$BASIS+lan.$STAND" > .tag
+
+      - name: Rust
+        if: steps.da.outputs.schon == '0'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Tests
+        if: steps.da.outputs.schon == '0'
+        working-directory: src
+        run: cargo test --all
+
+      - name: cross
+        if: steps.da.outputs.schon == '0'
+        uses: baptiste0928/cargo-install@v3
+        with:
+          crate: cross
+
+      - name: Programm bauen (linux/amd64)
+        if: steps.da.outputs.schon == '0'
+        working-directory: src
+        run: ./scripts/build-cross.sh linux/amd64
+
+      - name: Buildx
+        if: steps.da.outputs.schon == '0'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Anmelden bei ghcr.io
+        if: steps.da.outputs.schon == '0'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image bauen und veröffentlichen
+        if: steps.da.outputs.schon == '0'
+        uses: docker/build-push-action@v7
+        with:
+          context: src
+          file: src/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.v.outputs.tag }}
+            org.opencontainers.image.description=govee2mqtt ${{ steps.v.outputs.basis }} mit Fix „Szenen zuerst lokal“ (wez/govee2mqtt#753)
+            de.smint86.homeserver.basis=${{ steps.v.outputs.basis }}
+            de.smint86.homeserver.patch-sha256=${{ steps.v.outputs.patch_sha }}
