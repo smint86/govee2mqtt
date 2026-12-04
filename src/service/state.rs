@@ -628,11 +628,8 @@ impl State {
             let mut names = vec![];
             for cat in categories {
                 for scene in cat.scenes {
-                    for effect in scene.light_effects {
-                        if effect.scene_code != 0 {
-                            names.push(scene.scene_name);
-                            break;
-                        }
+                    if scene.lan_effect().is_some() {
+                        names.push(scene.scene_name);
                     }
                 }
             }
@@ -697,26 +694,35 @@ impl State {
 
     /// Returns true if `scene` is one of the device's DIY scenes, which
     /// the Platform API resolves before the LAN scene catalog. The list is
-    /// cached; if it cannot be fetched quickly (e.g. while Govee's cloud
-    /// is unreachable), this returns false so that the LAN API is used.
+    /// cached. When the cached list is due for a refresh, the refresh runs
+    /// in the background and this waits only briefly for it, so that a
+    /// scene command is not held up by Govee's cloud; if the list is not
+    /// available in time, this returns false so that the LAN API is used.
     async fn is_platform_diy_scene(self: &Arc<Self>, device: &Device, scene: &str) -> bool {
         let (Some(client), Some(info)) = (
             self.get_platform_client().await,
-            device.http_device_info.as_ref(),
+            device.http_device_info.clone(),
         ) else {
             return false;
         };
-        match tokio::time::timeout(Duration::from_secs(3), client.get_device_diy_scenes(info)).await
-        {
-            Ok(Ok(caps)) => caps
+        let lookup = tokio::spawn(async move { client.get_device_diy_scenes(&info).await });
+        match tokio::time::timeout(Duration::from_millis(300), lookup).await {
+            Ok(Ok(Ok(caps))) => caps
                 .iter()
                 .any(|cap| crate::service::device::scene_capability_has_option(cap, scene)),
+            Ok(Ok(Err(err))) => {
+                log::debug!("is_platform_diy_scene({device}): {err:#}");
+                false
+            }
             Ok(Err(err)) => {
                 log::debug!("is_platform_diy_scene({device}): {err:#}");
                 false
             }
             Err(_) => {
-                log::debug!("is_platform_diy_scene({device}): timed out");
+                log::debug!(
+                    "is_platform_diy_scene({device}): DIY scene list not ready, \
+                     refreshing it in the background"
+                );
                 false
             }
         }
@@ -739,8 +745,9 @@ impl State {
         // scenes: a Platform API request is applied seconds later and, when
         // scenes are switched quickly, replaces whatever scene was chosen in
         // the meantime; and while it is pending, it holds up every following
-        // command for the device. If the LAN API fails, the error is
-        // reported instead.
+        // command for the device. If sending via the LAN API fails, the
+        // error is reported instead; as the LAN API does not acknowledge
+        // scenes, a device that does not answer afterwards is only logged.
         if let (true, Some(lan_dev)) = (*PREFER_LAN_SCENES, &device.lan_device) {
             if device.has_inline_platform_scene(scene)
                 || self.is_platform_diy_scene(device, scene).await
