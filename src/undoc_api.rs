@@ -569,6 +569,16 @@ pub struct LightEffectEntry {
     pub speed_info: JsonValue,
 }
 
+impl LightEffectEntry {
+    /// Returns true if this entry can be sent via the LAN API.
+    /// Scene code 0 usually means that there is no code, except for the
+    /// built-in effects (scene type 0, without parameters), where code 0
+    /// is a real effect: Sunrise, for example on the H6871.
+    pub fn has_lan_scene_code(&self) -> bool {
+        self.scene_code != 0 || (self.scene_type == 0 && self.scence_param.is_empty())
+    }
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
@@ -954,6 +964,33 @@ mod test {
         let resp: LightEffectLibraryResponse =
             from_json(include_str!("../test-data/light-effect-library-h6072.json")).unwrap();
         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+    }
+
+    #[test]
+    fn lan_scene_code() {
+        let entry = |code: u16, scene_type: u32, param: &str| -> LightEffectEntry {
+            serde_json::from_value(serde_json::json!({
+                "scenceParamId": 1,
+                "scenceName": "",
+                "scenceParam": param,
+                "sceneCode": code,
+                "specialEffect": [],
+                "cmdVersion": null,
+                "sceneType": scene_type,
+                "diyEffectCode": [],
+                "diyEffectStr": "",
+                "rules": [],
+                "speedInfo": {},
+            }))
+            .unwrap()
+        };
+        // Sunrise and Sunset on the H6871: built-in effects with codes 0 and 1
+        assert!(entry(0, 0, "").has_lan_scene_code());
+        assert!(entry(1, 0, "").has_lan_scene_code());
+        // A parameterized scene needs a real code
+        assert!(entry(2104, 2, "owABBQ==").has_lan_scene_code());
+        assert!(!entry(0, 2, "owABBQ==").has_lan_scene_code());
+        assert!(!entry(0, 0, "owABBQ==").has_lan_scene_code());
     }
 
     #[test]

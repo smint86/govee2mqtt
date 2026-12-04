@@ -264,7 +264,7 @@ impl LanDevice {
         for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
             for scene in category.scenes {
                 for effect in scene.light_effects {
-                    if scene.scene_name == scene_name && effect.scene_code != 0 {
+                    if scene.scene_name == scene_name && effect.has_lan_scene_code() {
                         let encoded = Base64HexBytes::encode_for_sku(
                             "Generic:Light",
                             &SetSceneCode::new(effect.scene_code, effect.scence_param),
