@@ -1,5 +1,87 @@
+diff --git a/src/commands/lan_control.rs b/src/commands/lan_control.rs
+index 88c2c1d..3a1e9a9 100644
+--- a/src/commands/lan_control.rs
++++ b/src/commands/lan_control.rs
+@@ -76,14 +76,10 @@ impl LanControlCommand {
+                 let mut scene_code_by_name = BTreeMap::new();
+                 for category in GoveeUndocumentedApi::get_scenes_for_device(&device.sku).await? {
+                     for scene in category.scenes {
+-                        for effect in scene.light_effects {
+-                            if effect.scene_code != 0 {
+-                                scene_code_by_name.insert(
+-                                    Uncased::new(scene.scene_name),
+-                                    SetSceneCode::new(effect.scene_code, effect.scence_param),
+-                                );
+-                                break;
+-                            }
++                        if let Some(effect) = scene.lan_effect() {
++                            let code =
++                                SetSceneCode::new(effect.scene_code, effect.scence_param.clone());
++                            scene_code_by_name.insert(Uncased::new(scene.scene_name), code);
+                         }
+                     }
+                 }
+diff --git a/src/lan_api.rs b/src/lan_api.rs
+index 16f6f87..aea3d40 100644
+--- a/src/lan_api.rs
++++ b/src/lan_api.rs
+@@ -260,22 +260,41 @@ impl LanDevice {
+         .await
+     }
+ 
++    /// Returns true if `scene_name` is in the LAN scene catalog of this
++    /// device, with a scene code that `set_scene_by_name` can send.
++    /// Returns false if the catalog cannot be loaded.
++    pub async fn has_scene(&self, scene_name: &str) -> bool {
++        match GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await {
++            Ok(categories) => categories.iter().any(|category| {
++                category.scenes.iter().any(|scene| {
++                    scene.scene_name.eq_ignore_ascii_case(scene_name)
++                        && scene.lan_effect().is_some()
++                })
++            }),
++            Err(err) => {
++                log::warn!("has_scene({scene_name}) for {}: {err:#}", self.device);
++                false
++            }
++        }
++    }
++
+     pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
+         for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
+             for scene in category.scenes {
+-                for effect in scene.light_effects {
+-                    if scene.scene_name == scene_name && effect.scene_code != 0 {
+-                        let encoded = Base64HexBytes::encode_for_sku(
+-                            "Generic:Light",
+-                            &SetSceneCode::new(effect.scene_code, effect.scence_param),
+-                        )?
+-                        .base64();
+-                        log::info!(
+-                            "sending scene packet {encoded:x?} for {scene_name}, code {}",
+-                            effect.scene_code
+-                        );
+-                        return self.send_real(encoded).await;
+-                    }
++                if !scene.scene_name.eq_ignore_ascii_case(scene_name) {
++                    continue;
++                }
++                if let Some(effect) = scene.lan_effect() {
++                    let encoded = Base64HexBytes::encode_for_sku(
++                        "Generic:Light",
++                        &SetSceneCode::new(effect.scene_code, effect.scence_param.clone()),
++                    )?
++                    .base64();
++                    log::info!(
++                        "sending scene packet {encoded:x?} for {scene_name}, code {}",
++                        effect.scene_code
++                    );
++                    return self.send_real(encoded).await;
+                 }
+             }
+         }
 diff --git a/src/service/device.rs b/src/service/device.rs
-index 707c0f5..7cfd426 100644
+index 707c0f5..b836755 100644
 --- a/src/service/device.rs
 +++ b/src/service/device.rs
 @@ -2,7 +2,8 @@ use crate::ble::NotifyHumidifierNightlightParams;
@@ -12,20 +94,10 @@ index 707c0f5..7cfd426 100644
  };
  use crate::service::quirks::{resolve_quirk, Quirk, BULB};
  use chrono::{DateTime, Utc};
-@@ -446,6 +447,30 @@ impl Device {
+@@ -446,6 +447,20 @@ impl Device {
          }
      }
  
-+    /// Returns true if the device answered a LAN status query recently.
-+    /// The periodic poller queries LAN devices about every 30 seconds,
-+    /// so a status that is older than `max_age` suggests that the
-+    /// device is currently not reachable via the LAN.
-+    pub fn lan_status_is_recent(&self, max_age: chrono::Duration) -> bool {
-+        self.last_lan_device_status_update
-+            .map(|updated| Utc::now() - updated <= max_age)
-+            .unwrap_or(false)
-+    }
-+
 +    /// Returns true if `scene` names an option that the Platform API
 +    /// device metadata itself defines as a scene, other than the regular
 +    /// light scene catalog; for example a snapshot. The Platform API
@@ -43,7 +115,7 @@ index 707c0f5..7cfd426 100644
      pub fn avoid_platform_api(&self) -> bool {
          if let Some(quirk) = self.resolve_quirk() {
              if quirk.avoid_platform_api {
-@@ -603,6 +628,22 @@ impl Device {
+@@ -603,6 +618,22 @@ impl Device {
      }
  }
  
@@ -66,7 +138,7 @@ index 707c0f5..7cfd426 100644
  #[cfg(test)]
  mod test {
      use super::*;
-@@ -618,4 +659,58 @@ mod test {
+@@ -618,4 +649,45 @@ mod test {
          let device = Device::new("H6127", "ce");
          assert_eq!(device.name(), "H6127_CE");
      }
@@ -111,35 +183,18 @@ index 707c0f5..7cfd426 100644
 +        assert!(scene_capability_has_option(&diy, "christmas"));
 +        assert!(!scene_capability_has_option(&diy, "Aurora"));
 +    }
-+
-+    #[test]
-+    fn lan_status_age() {
-+        let mut device = Device::new("H6871", "AA:BB:CC:DD:EE:FF:42:2A");
-+        let max_age = chrono::Duration::minutes(3);
-+        assert!(!device.lan_status_is_recent(max_age));
-+
-+        device.last_lan_device_status_update = Some(Utc::now());
-+        assert!(device.lan_status_is_recent(max_age));
-+
-+        device.last_lan_device_status_update = Some(Utc::now() - chrono::Duration::minutes(10));
-+        assert!(!device.lan_status_is_recent(max_age));
-+    }
  }
 diff --git a/src/service/state.rs b/src/service/state.rs
-index ff317bc..273681d 100644
+index ff317bc..d350445 100644
 --- a/src/service/state.rs
 +++ b/src/service/state.rs
-@@ -15,6 +15,30 @@ use std::time::Instant;
+@@ -15,6 +15,26 @@ use std::time::Instant;
  use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, Semaphore};
  use tokio::time::{sleep, Duration};
  
-+/// How old the last LAN status of a device may be for scenes to be
-+/// sent via the LAN API first; see `State::device_set_scene`.
-+/// The periodic poller queries LAN devices about every 30 seconds.
-+const LAN_SCENE_MAX_STATUS_AGE_SECS: i64 = 90;
-+
-+/// Set GOVEE_PREFER_LAN_SCENES=true to try the LAN API before the
-+/// Platform API when setting scenes; see `State::device_set_scene`.
++/// Set GOVEE_PREFER_LAN_SCENES=true to send scenes from the LAN scene
++/// catalog via the LAN API, rather than the Platform API, even when an
++/// API key is configured; see `State::device_set_scene`.
 +/// Off by default: some models do not play every catalog scene
 +/// correctly via the LAN API.
 +/// <https://github.com/wez/govee2mqtt/issues/353>
@@ -160,7 +215,21 @@ index ff317bc..273681d 100644
  #[derive(Default)]
  pub struct State {
      devices_by_id: Mutex<HashMap<String, Device>>,
-@@ -643,19 +667,147 @@ impl State {
+@@ -608,11 +628,8 @@ impl State {
+             let mut names = vec![];
+             for cat in categories {
+                 for scene in cat.scenes {
+-                    for effect in scene.light_effects {
+-                        if effect.scene_code != 0 {
+-                            names.push(scene.scene_name);
+-                            break;
+-                        }
++                    if scene.lan_effect().is_some() {
++                        names.push(scene.scene_name);
+                     }
+                 }
+             }
+@@ -643,15 +660,132 @@ impl State {
          anyhow::bail!("Unable to set temperature for {device}");
      }
  
@@ -198,26 +267,35 @@ index ff317bc..273681d 100644
 +
 +    /// Returns true if `scene` is one of the device's DIY scenes, which
 +    /// the Platform API resolves before the LAN scene catalog. The list is
-+    /// cached; if it cannot be fetched quickly (e.g. while Govee's cloud
-+    /// is unreachable), this returns false so that the LAN API is used.
++    /// cached. When the cached list is due for a refresh, the refresh runs
++    /// in the background and this waits only briefly for it, so that a
++    /// scene command is not held up by Govee's cloud; if the list is not
++    /// available in time, this returns false so that the LAN API is used.
 +    async fn is_platform_diy_scene(self: &Arc<Self>, device: &Device, scene: &str) -> bool {
 +        let (Some(client), Some(info)) = (
 +            self.get_platform_client().await,
-+            device.http_device_info.as_ref(),
++            device.http_device_info.clone(),
 +        ) else {
 +            return false;
 +        };
-+        match tokio::time::timeout(Duration::from_secs(3), client.get_device_diy_scenes(info)).await
-+        {
-+            Ok(Ok(caps)) => caps
++        let lookup = tokio::spawn(async move { client.get_device_diy_scenes(&info).await });
++        match tokio::time::timeout(Duration::from_millis(300), lookup).await {
++            Ok(Ok(Ok(caps))) => caps
 +                .iter()
 +                .any(|cap| crate::service::device::scene_capability_has_option(cap, scene)),
++            Ok(Ok(Err(err))) => {
++                log::debug!("is_platform_diy_scene({device}): {err:#}");
++                false
++            }
 +            Ok(Err(err)) => {
 +                log::debug!("is_platform_diy_scene({device}): {err:#}");
 +                false
 +            }
 +            Err(_) => {
-+                log::debug!("is_platform_diy_scene({device}): timed out");
++                log::debug!(
++                    "is_platform_diy_scene({device}): DIY scene list not ready, \
++                     refreshing it in the background"
++                );
 +                false
 +            }
 +        }
@@ -230,67 +308,55 @@ index ff317bc..273681d 100644
      ) -> anyhow::Result<()> {
 -        // TODO: some plumbing to maintain offline scene controls for preferred-LAN control
 -        let avoid_platform_api = device.avoid_platform_api();
-+        // With GOVEE_PREFER_LAN_SCENES=true, try the LAN API first: scenes
-+        // from the LAN scene catalog are then applied locally, without a
-+        // round trip through Govee's cloud, and keep working during cloud
-+        // outages. This is only done while the device is answering LAN
-+        // status queries. Names that the Platform API resolves before the
-+        // scene catalog (snapshots, DIY scenes) keep going there, as do
-+        // scenes the LAN API cannot set (e.g. music modes).
++        // With GOVEE_PREFER_LAN_SCENES=true, scenes from the device's LAN
++        // scene catalog are only ever sent via the LAN API, even when an
++        // API key is configured: they are applied locally, without a round
++        // trip through Govee's cloud, and keep working during cloud outages.
++        // Names that the Platform API resolves before the scene catalog
++        // (snapshots, DIY scenes) keep going there, as do scenes that are
++        // not in the LAN catalog (e.g. music modes).
 +        //
-+        // Once a scene packet was sent via the LAN API, the scene is not
-+        // sent via the Platform API as well, even if the device does not
-+        // answer the status query that follows: a device that is busy
-+        // switching scenes may answer late, and a Platform API request
-+        // that is sent in addition is applied seconds later, replacing
-+        // whatever scene was chosen in the meantime. A missing answer is
-+        // logged instead. A device that really is gone stops answering
-+        // the periodic LAN status queries, and once its last answer is
-+        // older than LAN_SCENE_MAX_STATUS_AGE_SECS, scenes go to the
-+        // Platform API again.
-+        let mut lan_error = None;
++        // There is deliberately no fallback to the Platform API for catalog
++        // scenes: a Platform API request is applied seconds later and, when
++        // scenes are switched quickly, replaces whatever scene was chosen in
++        // the meantime; and while it is pending, it holds up every following
++        // command for the device. If sending via the LAN API fails, the
++        // error is reported instead; as the LAN API does not acknowledge
++        // scenes, a device that does not answer afterwards is only logged.
 +        if let (true, Some(lan_dev)) = (*PREFER_LAN_SCENES, &device.lan_device) {
-+            if !device
-+                .lan_status_is_recent(chrono::Duration::seconds(LAN_SCENE_MAX_STATUS_AGE_SECS))
-+            {
-+                log::info!(
-+                    "{device} has not answered LAN status queries recently; \
-+                     not preferring the LAN API to set scene {scene}"
-+                );
-+            } else if device.has_inline_platform_scene(scene)
++            if device.has_inline_platform_scene(scene)
 +                || self.is_platform_diy_scene(device, scene).await
 +            {
 +                log::debug!(
 +                    "Scene {scene} is a Platform API scene (e.g. snapshot or DIY) \
-+                     of {device}; not preferring the LAN API"
++                     of {device}; not using the LAN API"
 +                );
-+            } else {
-+                match lan_dev.set_scene_by_name(scene).await {
++            } else if lan_dev.has_scene(scene).await {
++                lan_dev
++                    .set_scene_by_name(scene)
++                    .await
++                    .with_context(|| format!("LAN API failed to set {device} to scene {scene}"))?;
++                // The LAN API does not acknowledge scene packets. Only record
++                // the scene as active when the device answers afterwards.
++                match self.lan_device_answers(lan_dev).await {
 +                    Ok(()) => {
-+                        match self.lan_device_answers(lan_dev).await {
-+                            Ok(()) => {
-+                                log::info!("Used LAN API to set {device} to scene {scene}")
-+                            }
-+                            Err(err) => log::warn!(
-+                                "Used LAN API to set {device} to scene {scene}, but the \
-+                                 device did not answer afterwards, so the scene may not \
-+                                 have been applied; not resending it via the Platform \
-+                                 API: {err:#}"
-+                            ),
-+                        }
++                        log::info!("Used LAN API to set {device} to scene {scene}");
 +                        self.device_mut(&device.sku, &device.id)
 +                            .await
 +                            .set_active_scene(Some(scene));
-+                        return Ok(());
 +                    }
-+                    Err(err) => {
-+                        log::info!(
-+                            "LAN API did not set {device} to scene {scene}, \
-+                             trying the Platform API: {err:#}"
-+                        );
-+                        lan_error = Some(err);
-+                    }
++                    Err(err) => log::warn!(
++                        "Used LAN API to set {device} to scene {scene}, but the \
++                         device did not answer afterwards, so the scene may not \
++                         have been applied: {err:#}"
++                    ),
 +                }
++                return Ok(());
++            } else {
++                log::debug!(
++                    "Scene {scene} is not in the LAN scene catalog of {device}; \
++                     not using the LAN API"
++                );
 +            }
 +        }
  
@@ -299,36 +365,119 @@ index ff317bc..273681d 100644
              if let Some(client) = self.get_platform_client().await {
                  if let Some(info) = &device.http_device_info {
                      log::info!("Using Platform API to set {device} to scene {scene}");
--                    client.set_scene_by_name(info, scene).await?;
-+                    if let Err(err) = client.set_scene_by_name(info, scene).await {
-+                        return Err(match lan_error {
-+                            Some(lan_err) => err.context(format!(
-+                                "Platform API failed to set scene {scene} \
-+                                 (LAN API failed before: {lan_err:#})"
-+                            )),
-+                            None => err,
-+                        });
-+                    }
-                     self.device_mut(&device.sku, &device.id)
-                         .await
-                         .set_active_scene(Some(scene));
-@@ -664,14 +816,12 @@ impl State {
-             }
+@@ -665,13 +799,7 @@ impl State {
          }
  
--        if let Some(lan_dev) = &device.lan_device {
+         if let Some(lan_dev) = &device.lan_device {
 -            log::info!("Using LAN API to set {device} to scene {scene}");
 -            lan_dev.set_scene_by_name(scene).await?;
-+        if let Some(err) = lan_error {
-+            return Err(err);
-+        }
- 
+-
 -            self.device_mut(&device.sku, &device.id)
 -                .await
 -                .set_active_scene(Some(scene));
 -            return Ok(());
-+        if let Some(lan_dev) = &device.lan_device {
 +            return self.lan_set_scene(device, lan_dev, scene).await;
          }
  
          anyhow::bail!("Unable to set scene for {device}");
+diff --git a/src/undoc_api.rs b/src/undoc_api.rs
+index d87905d..2f470dd 100644
+--- a/src/undoc_api.rs
++++ b/src/undoc_api.rs
+@@ -569,6 +569,32 @@ pub struct LightEffectEntry {
+     pub speed_info: JsonValue,
+ }
+ 
++impl LightEffectEntry {
++    /// Scene code 0 usually means that there is no code, except for a
++    /// built-in effect (scene type 0, without parameters), where code 0
++    /// is a real effect: Sunrise, for example on the H6871.
++    fn is_builtin_code_zero(&self) -> bool {
++        self.scene_code == 0 && self.scene_type == 0 && self.scence_param.is_empty()
++    }
++}
++
++impl LightEffectScene {
++    /// Returns the light effect to send via the LAN API, if any: the first
++    /// one with a scene code, or else a built-in effect with code 0.
++    pub fn lan_effect(&self) -> Option<&LightEffectEntry> {
++        self.light_effects
++            .iter()
++            .find(|e| e.scene_code != 0)
++            .or_else(|| {
++                if self.scene_type == 0 {
++                    self.light_effects.iter().find(|e| e.is_builtin_code_zero())
++                } else {
++                    None
++                }
++            })
++    }
++}
++
+ #[derive(Deserialize, Debug)]
+ #[serde(rename_all = "camelCase")]
+ #[cfg_attr(debug_assertions, serde(deny_unknown_fields))]
+@@ -956,6 +982,63 @@ mod test {
+         k9::assert_matches_snapshot!(format!("{resp:#?}"));
+     }
+ 
++    #[test]
++    fn lan_effect() {
++        let entry = |code: u16, scene_type: u32, param: &str| {
++            serde_json::json!({
++                "scenceParamId": 1,
++                "scenceName": "",
++                "scenceParam": param,
++                "sceneCode": code,
++                "specialEffect": [],
++                "cmdVersion": null,
++                "sceneType": scene_type,
++                "diyEffectCode": [],
++                "diyEffectStr": "",
++                "rules": [],
++                "speedInfo": {},
++            })
++        };
++        let scene = |scene_type: u32, effects: Vec<serde_json::Value>| -> LightEffectScene {
++            serde_json::from_value(serde_json::json!({
++                "sceneId": 1,
++                "iconUrls": [],
++                "sceneName": "Test",
++                "analyticName": "",
++                "sceneType": scene_type,
++                "sceneCode": 0,
++                "scenceCategoryId": 1,
++                "popUpPrompt": 0,
++                "scenesHint": "",
++                "rule": {},
++                "lightEffects": effects,
++                "voiceUrl": "",
++                "createTime": 0,
++            }))
++            .unwrap()
++        };
++        let code = |s: &LightEffectScene| s.lan_effect().map(|e| e.scene_code);
++
++        // Sunrise and Sunset on the H6871: built-in effects with codes 0 and 1
++        assert_eq!(code(&scene(0, vec![entry(0, 0, "")])), Some(0));
++        assert_eq!(code(&scene(0, vec![entry(1, 0, "")])), Some(1));
++        // A real code wins over a code 0 entry listed before it
++        assert_eq!(
++            code(&scene(0, vec![entry(0, 0, ""), entry(1, 0, "")])),
++            Some(1)
++        );
++        // A parameterized scene needs a real code
++        assert_eq!(
++            code(&scene(2, vec![entry(2104, 2, "owABBQ==")])),
++            Some(2104)
++        );
++        assert_eq!(code(&scene(2, vec![entry(0, 2, "owABBQ==")])), None);
++        assert_eq!(code(&scene(0, vec![entry(0, 0, "owABBQ==")])), None);
++        // Code 0 only counts for built-in scenes
++        assert_eq!(code(&scene(2, vec![entry(0, 0, "")])), None);
++        assert_eq!(code(&scene(0, vec![])), None);
++    }
++
+     #[test]
+     fn issue_14() {
+         let resp: DevicesResponse = from_json(include_str!("../test-data/issue14.json")).unwrap();

@@ -1,18 +1,17 @@
 # govee2mqtt für den Homeserver
 
 Fork von [wez/govee2mqtt](https://github.com/wez/govee2mqtt) mit einem einzigen Fix: die Einstellung
-`GOVEE_PREFER_LAN_SCENES=true`. Mit ihr gehen Szenen aus dem Szenenkatalog zuerst über die LAN-API, solange das
-Gerät im Heimnetz antwortet (Statusabfrage in den letzten 90 Sekunden). Die Govee-Cloud (Platform API) nimmt
-nur, was die LAN-API nicht kann (DIY-Szenen, Momentaufnahmen, Musikmodi), oder springt ein, wenn das Gerät
-länger nicht im Heimnetz antwortet. Ist eine Szene per LAN gesendet, geht sie nie zusätzlich an die Cloud, auch
-wenn die Kette danach nicht sofort antwortet (seit PATCH-STAND 2): Die Cloud führte sie sonst Sekunden später
-aus und überschrieb eine inzwischen gewählte Szene. Upstream geht mit einem API-Schlüssel jede Szene über
+`GOVEE_PREFER_LAN_SCENES=true`. Mit ihr gehen Szenen aus dem LAN-Szenenkatalog nur über die LAN-API, nie über die
+Govee-Cloud (seit PATCH-STAND 3, Christians Entscheidung 4.12.2026 „nur lokal“): Ein Cloud-Rückfall kam Sekunden
+später an, überschrieb beim schnellen Umschalten die neue Wahl und hielt alle folgenden Befehle auf. Klappt das Senden
+per LAN nicht, gibt es einen Fehler. Die Cloud (Platform API) nimmt nur, was es lokal nicht gibt: DIY-Szenen,
+Momentaufnahmen, Musikmodi. Sunrise (Code 0) geht seit Stand 3 ebenfalls lokal. Upstream geht mit einem API-Schlüssel jede Szene über
 die Cloud ([wez/govee2mqtt#753](https://github.com/wez/govee2mqtt/issues/753)). Ohne die Einstellung verhält
 sich das Image wie Upstream; sie ist Pflicht, weil manche Modelle Szenen per LAN falsch abspielen (#353, #354).
 
 - **Branch `lan-first`:** nur der Fix, auf `main` von Upstream; daraus der Pull-Request an den Entwickler
-  (wez/govee2mqtt#754). Branch `lan-ohne-nachsenden` = `lan-first` plus „kein Cloud-Nachsenden“; er wird nach
-  Christians Test in `lan-first` übernommen.
+  (wez/govee2mqtt#754). Branch `lan-ohne-nachsenden` = `lan-first` plus „nur lokal“, Sunrise und Review-Befunde;
+  Quelle von PATCH-STAND 3. Ob und wie er in #754 eingeht, entscheidet Christian nach seinem Test.
 - **Branch `homeserver`:** diese Datei, `lan-first.patch` (nur `src/`), `PATCH-STAND` und der Workflow
   `.github/workflows/homeserver.yml`. Er baut wöchentlich (sonntags 3:17 UTC) aus der neuesten Upstream-Version
   plus Patch das Image `ghcr.io/smint86/govee2mqtt:<Datum der Upstream-Version>.<PATCH-STAND>` (nur
