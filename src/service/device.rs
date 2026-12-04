@@ -445,16 +445,6 @@ impl Device {
         )
     }
 
-    /// Returns true if the device answered a LAN status query recently.
-    /// The periodic poller queries LAN devices about every 30 seconds,
-    /// so a status that is older than `max_age` suggests that the
-    /// device is currently not reachable via the LAN.
-    pub fn lan_status_is_recent(&self, max_age: chrono::Duration) -> bool {
-        self.last_lan_device_status_update
-            .map(|updated| Utc::now() - updated <= max_age)
-            .unwrap_or(false)
-    }
-
     /// Returns true if `scene` names an option that the Platform API
     /// device metadata itself defines as a scene, other than the regular
     /// light scene catalog; for example a snapshot. The Platform API
@@ -691,18 +681,5 @@ mod test {
         let diy = scene_cap("diyScene", &["Christmas"]);
         assert!(scene_capability_has_option(&diy, "christmas"));
         assert!(!scene_capability_has_option(&diy, "Aurora"));
-    }
-
-    #[test]
-    fn lan_status_age() {
-        let mut device = Device::new("H6871", "AA:BB:CC:DD:EE:FF:42:2A");
-        let max_age = chrono::Duration::minutes(3);
-        assert!(!device.lan_status_is_recent(max_age));
-
-        device.last_lan_device_status_update = Some(Utc::now());
-        assert!(device.lan_status_is_recent(max_age));
-
-        device.last_lan_device_status_update = Some(Utc::now() - chrono::Duration::minutes(10));
-        assert!(!device.lan_status_is_recent(max_age));
     }
 }

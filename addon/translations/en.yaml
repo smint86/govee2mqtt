@@ -94,8 +94,8 @@ configuration:
     description: >-
       When an API key is configured, scenes are applied via Govee's
       cloud by default. Enable this to send scenes from the scene
-      catalog via the LAN API first, falling back to the cloud if that
-      fails. Some models do not play every scene correctly via the
+      catalog via the LAN API only; DIY scenes and music modes still
+      use the cloud. Some models do not play every scene correctly via the
       LAN API, so check your scenes after enabling it.
 
 

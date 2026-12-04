@@ -260,6 +260,24 @@ impl LanDevice {
         .await
     }
 
+    /// Returns true if `scene_name` is in the LAN scene catalog of this
+    /// device, with a scene code that `set_scene_by_name` can send.
+    /// Returns false if the catalog cannot be loaded.
+    pub async fn has_scene(&self, scene_name: &str) -> bool {
+        match GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await {
+            Ok(categories) => categories.iter().any(|category| {
+                category.scenes.iter().any(|scene| {
+                    scene.scene_name == scene_name
+                        && scene.light_effects.iter().any(|e| e.has_lan_scene_code())
+                })
+            }),
+            Err(err) => {
+                log::warn!("has_scene({scene_name}) for {}: {err:#}", self.device);
+                false
+            }
+        }
+    }
+
     pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
         for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
             for scene in category.scenes {

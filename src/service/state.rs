@@ -15,13 +15,9 @@ use std::time::Instant;
 use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard, Semaphore};
 use tokio::time::{sleep, Duration};
 
-/// How old the last LAN status of a device may be for scenes to be
-/// sent via the LAN API first; see `State::device_set_scene`.
-/// The periodic poller queries LAN devices about every 30 seconds.
-const LAN_SCENE_MAX_STATUS_AGE_SECS: i64 = 90;
-
-/// Set GOVEE_PREFER_LAN_SCENES=true to try the LAN API before the
-/// Platform API when setting scenes; see `State::device_set_scene`.
+/// Set GOVEE_PREFER_LAN_SCENES=true to send scenes from the LAN scene
+/// catalog via the LAN API, rather than the Platform API, even when an
+/// API key is configured; see `State::device_set_scene`.
 /// Off by default: some models do not play every catalog scene
 /// correctly via the LAN API.
 /// <https://github.com/wez/govee2mqtt/issues/353>
@@ -731,67 +727,51 @@ impl State {
         device: &Device,
         scene: &str,
     ) -> anyhow::Result<()> {
-        // With GOVEE_PREFER_LAN_SCENES=true, try the LAN API first: scenes
-        // from the LAN scene catalog are then applied locally, without a
-        // round trip through Govee's cloud, and keep working during cloud
-        // outages. This is only done while the device is answering LAN
-        // status queries. Names that the Platform API resolves before the
-        // scene catalog (snapshots, DIY scenes) keep going there, as do
-        // scenes the LAN API cannot set (e.g. music modes).
+        // With GOVEE_PREFER_LAN_SCENES=true, scenes from the device's LAN
+        // scene catalog are only ever sent via the LAN API, even when an
+        // API key is configured: they are applied locally, without a round
+        // trip through Govee's cloud, and keep working during cloud outages.
+        // Names that the Platform API resolves before the scene catalog
+        // (snapshots, DIY scenes) keep going there, as do scenes that are
+        // not in the LAN catalog (e.g. music modes).
         //
-        // Once a scene packet was sent via the LAN API, the scene is not
-        // sent via the Platform API as well, even if the device does not
-        // answer the status query that follows: a device that is busy
-        // switching scenes may answer late, and a Platform API request
-        // that is sent in addition is applied seconds later, replacing
-        // whatever scene was chosen in the meantime. A missing answer is
-        // logged instead. A device that really is gone stops answering
-        // the periodic LAN status queries, and once its last answer is
-        // older than LAN_SCENE_MAX_STATUS_AGE_SECS, scenes go to the
-        // Platform API again.
-        let mut lan_error = None;
+        // There is deliberately no fallback to the Platform API for catalog
+        // scenes: a Platform API request is applied seconds later and, when
+        // scenes are switched quickly, replaces whatever scene was chosen in
+        // the meantime; and while it is pending, it holds up every following
+        // command for the device. If the LAN API fails, the error is
+        // reported instead.
         if let (true, Some(lan_dev)) = (*PREFER_LAN_SCENES, &device.lan_device) {
-            if !device
-                .lan_status_is_recent(chrono::Duration::seconds(LAN_SCENE_MAX_STATUS_AGE_SECS))
-            {
-                log::info!(
-                    "{device} has not answered LAN status queries recently; \
-                     not preferring the LAN API to set scene {scene}"
-                );
-            } else if device.has_inline_platform_scene(scene)
+            if device.has_inline_platform_scene(scene)
                 || self.is_platform_diy_scene(device, scene).await
             {
                 log::debug!(
                     "Scene {scene} is a Platform API scene (e.g. snapshot or DIY) \
-                     of {device}; not preferring the LAN API"
+                     of {device}; not using the LAN API"
                 );
-            } else {
-                match lan_dev.set_scene_by_name(scene).await {
-                    Ok(()) => {
-                        match self.lan_device_answers(lan_dev).await {
-                            Ok(()) => {
-                                log::info!("Used LAN API to set {device} to scene {scene}")
-                            }
-                            Err(err) => log::warn!(
-                                "Used LAN API to set {device} to scene {scene}, but the \
-                                 device did not answer afterwards, so the scene may not \
-                                 have been applied; not resending it via the Platform \
-                                 API: {err:#}"
-                            ),
-                        }
-                        self.device_mut(&device.sku, &device.id)
-                            .await
-                            .set_active_scene(Some(scene));
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        log::info!(
-                            "LAN API did not set {device} to scene {scene}, \
-                             trying the Platform API: {err:#}"
-                        );
-                        lan_error = Some(err);
-                    }
+            } else if lan_dev.has_scene(scene).await {
+                lan_dev
+                    .set_scene_by_name(scene)
+                    .await
+                    .with_context(|| format!("LAN API failed to set {device} to scene {scene}"))?;
+                // The LAN API does not acknowledge scene packets
+                match self.lan_device_answers(lan_dev).await {
+                    Ok(()) => log::info!("Used LAN API to set {device} to scene {scene}"),
+                    Err(err) => log::warn!(
+                        "Used LAN API to set {device} to scene {scene}, but the \
+                         device did not answer afterwards, so the scene may not \
+                         have been applied: {err:#}"
+                    ),
                 }
+                self.device_mut(&device.sku, &device.id)
+                    .await
+                    .set_active_scene(Some(scene));
+                return Ok(());
+            } else {
+                log::debug!(
+                    "Scene {scene} is not in the LAN scene catalog of {device}; \
+                     not using the LAN API"
+                );
             }
         }
 
@@ -799,25 +779,13 @@ impl State {
             if let Some(client) = self.get_platform_client().await {
                 if let Some(info) = &device.http_device_info {
                     log::info!("Using Platform API to set {device} to scene {scene}");
-                    if let Err(err) = client.set_scene_by_name(info, scene).await {
-                        return Err(match lan_error {
-                            Some(lan_err) => err.context(format!(
-                                "Platform API failed to set scene {scene} \
-                                 (LAN API failed before: {lan_err:#})"
-                            )),
-                            None => err,
-                        });
-                    }
+                    client.set_scene_by_name(info, scene).await?;
                     self.device_mut(&device.sku, &device.id)
                         .await
                         .set_active_scene(Some(scene));
                     return Ok(());
                 }
             }
-        }
-
-        if let Some(err) = lan_error {
-            return Err(err);
         }
 
         if let Some(lan_dev) = &device.lan_device {
