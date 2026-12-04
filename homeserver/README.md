@@ -2,13 +2,17 @@
 
 Fork von [wez/govee2mqtt](https://github.com/wez/govee2mqtt) mit einem einzigen Fix: die Einstellung
 `GOVEE_PREFER_LAN_SCENES=true`. Mit ihr gehen Szenen aus dem Szenenkatalog zuerst über die LAN-API, solange das
-Gerät im Heimnetz antwortet (Statusabfrage in den letzten 90 Sekunden und direkt nach dem Senden). Die
-Govee-Cloud (Platform API) nimmt nur, was die LAN-API nicht kann (DIY-Szenen, Momentaufnahmen, Musikmodi), oder
-springt ein, wenn das Gerät im Heimnetz nicht antwortet. Upstream geht mit einem API-Schlüssel jede Szene über
+Gerät im Heimnetz antwortet (Statusabfrage in den letzten 90 Sekunden). Die Govee-Cloud (Platform API) nimmt
+nur, was die LAN-API nicht kann (DIY-Szenen, Momentaufnahmen, Musikmodi), oder springt ein, wenn das Gerät
+länger nicht im Heimnetz antwortet. Ist eine Szene per LAN gesendet, geht sie nie zusätzlich an die Cloud, auch
+wenn die Kette danach nicht sofort antwortet (seit PATCH-STAND 2): Die Cloud führte sie sonst Sekunden später
+aus und überschrieb eine inzwischen gewählte Szene. Upstream geht mit einem API-Schlüssel jede Szene über
 die Cloud ([wez/govee2mqtt#753](https://github.com/wez/govee2mqtt/issues/753)). Ohne die Einstellung verhält
 sich das Image wie Upstream; sie ist Pflicht, weil manche Modelle Szenen per LAN falsch abspielen (#353, #354).
 
-- **Branch `lan-first`:** nur der Fix, auf `main` von Upstream; daraus der Pull-Request an den Entwickler.
+- **Branch `lan-first`:** nur der Fix, auf `main` von Upstream; daraus der Pull-Request an den Entwickler
+  (wez/govee2mqtt#754). Branch `lan-ohne-nachsenden` = `lan-first` plus „kein Cloud-Nachsenden“; er wird nach
+  Christians Test in `lan-first` übernommen.
 - **Branch `homeserver`:** diese Datei, `lan-first.patch` (nur `src/`), `PATCH-STAND` und der Workflow
   `.github/workflows/homeserver.yml`. Er baut wöchentlich (sonntags 3:17 UTC) aus der neuesten Upstream-Version
   plus Patch das Image `ghcr.io/smint86/govee2mqtt:<Datum der Upstream-Version>.<PATCH-STAND>` (nur
