@@ -735,10 +735,20 @@ impl State {
         // from the LAN scene catalog are then applied locally, without a
         // round trip through Govee's cloud, and keep working during cloud
         // outages. This is only done while the device is answering LAN
-        // status queries, and the device must answer again after the scene
-        // was sent. Names that the Platform API resolves before the scene
-        // catalog (snapshots, DIY scenes) keep going there, as do scenes
-        // the LAN API cannot set (e.g. music modes).
+        // status queries. Names that the Platform API resolves before the
+        // scene catalog (snapshots, DIY scenes) keep going there, as do
+        // scenes the LAN API cannot set (e.g. music modes).
+        //
+        // Once a scene packet was sent via the LAN API, the scene is not
+        // sent via the Platform API as well, even if the device does not
+        // answer the status query that follows: a device that is busy
+        // switching scenes may answer late, and a Platform API request
+        // that is sent in addition is applied seconds later, replacing
+        // whatever scene was chosen in the meantime. A missing answer is
+        // logged instead. A device that really is gone stops answering
+        // the periodic LAN status queries, and once its last answer is
+        // older than LAN_SCENE_MAX_STATUS_AGE_SECS, scenes go to the
+        // Platform API again.
         let mut lan_error = None;
         if let (true, Some(lan_dev)) = (*PREFER_LAN_SCENES, &device.lan_device) {
             if !device
@@ -756,13 +766,19 @@ impl State {
                      of {device}; not preferring the LAN API"
                 );
             } else {
-                let result = match lan_dev.set_scene_by_name(scene).await {
-                    Ok(()) => self.lan_device_answers(lan_dev).await,
-                    Err(err) => Err(err),
-                };
-                match result {
+                match lan_dev.set_scene_by_name(scene).await {
                     Ok(()) => {
-                        log::info!("Used LAN API to set {device} to scene {scene}");
+                        match self.lan_device_answers(lan_dev).await {
+                            Ok(()) => {
+                                log::info!("Used LAN API to set {device} to scene {scene}")
+                            }
+                            Err(err) => log::warn!(
+                                "Used LAN API to set {device} to scene {scene}, but the \
+                                 device did not answer afterwards, so the scene may not \
+                                 have been applied; not resending it via the Platform \
+                                 API: {err:#}"
+                            ),
+                        }
                         self.device_mut(&device.sku, &device.id)
                             .await
                             .set_active_scene(Some(scene));
