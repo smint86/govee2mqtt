@@ -761,18 +761,21 @@ impl State {
                     .set_scene_by_name(scene)
                     .await
                     .with_context(|| format!("LAN API failed to set {device} to scene {scene}"))?;
-                // The LAN API does not acknowledge scene packets
+                // The LAN API does not acknowledge scene packets. Only record
+                // the scene as active when the device answers afterwards.
                 match self.lan_device_answers(lan_dev).await {
-                    Ok(()) => log::info!("Used LAN API to set {device} to scene {scene}"),
+                    Ok(()) => {
+                        log::info!("Used LAN API to set {device} to scene {scene}");
+                        self.device_mut(&device.sku, &device.id)
+                            .await
+                            .set_active_scene(Some(scene));
+                    }
                     Err(err) => log::warn!(
                         "Used LAN API to set {device} to scene {scene}, but the \
                          device did not answer afterwards, so the scene may not \
                          have been applied: {err:#}"
                     ),
                 }
-                self.device_mut(&device.sku, &device.id)
-                    .await
-                    .set_active_scene(Some(scene));
                 return Ok(());
             } else {
                 log::debug!(

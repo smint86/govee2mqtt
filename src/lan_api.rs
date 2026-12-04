@@ -266,10 +266,10 @@ impl LanDevice {
     pub async fn has_scene(&self, scene_name: &str) -> bool {
         match GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await {
             Ok(categories) => categories.iter().any(|category| {
-                category
-                    .scenes
-                    .iter()
-                    .any(|scene| scene.scene_name == scene_name && scene.lan_effect().is_some())
+                category.scenes.iter().any(|scene| {
+                    scene.scene_name.eq_ignore_ascii_case(scene_name)
+                        && scene.lan_effect().is_some()
+                })
             }),
             Err(err) => {
                 log::warn!("has_scene({scene_name}) for {}: {err:#}", self.device);
@@ -281,7 +281,7 @@ impl LanDevice {
     pub async fn set_scene_by_name(&self, scene_name: &str) -> anyhow::Result<()> {
         for category in GoveeUndocumentedApi::get_scenes_for_device(&self.sku).await? {
             for scene in category.scenes {
-                if scene.scene_name != scene_name {
+                if !scene.scene_name.eq_ignore_ascii_case(scene_name) {
                     continue;
                 }
                 if let Some(effect) = scene.lan_effect() {
