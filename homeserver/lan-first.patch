@@ -185,7 +185,7 @@ index 707c0f5..b836755 100644
 +    }
  }
 diff --git a/src/service/state.rs b/src/service/state.rs
-index ff317bc..d350445 100644
+index ff317bc..eb7aea6 100644
 --- a/src/service/state.rs
 +++ b/src/service/state.rs
 @@ -15,6 +15,26 @@ use std::time::Instant;
@@ -229,7 +229,7 @@ index ff317bc..d350445 100644
                      }
                  }
              }
-@@ -643,15 +660,132 @@ impl State {
+@@ -643,15 +660,146 @@ impl State {
          anyhow::bail!("Unable to set temperature for {device}");
      }
  
@@ -244,6 +244,19 @@ index ff317bc..d350445 100644
 +        self.device_mut(&device.sku, &device.id)
 +            .await
 +            .set_active_scene(Some(scene));
++        // The LAN API does not acknowledge scene packets: only report the
++        // scene as applied when the device answers afterwards.
++        match self.lan_device_answers(lan_dev).await {
++            Ok(()) => self.notify_scene_applied(device, scene, "lan").await,
++            Err(err) => {
++                log::warn!(
++                    "Used LAN API to set {device} to scene {scene}, but the \
++                     device did not answer afterwards, so the scene may not \
++                     have been applied: {err:#}"
++                );
++                self.spawn_notify_of_state_change(device);
++            }
++        }
 +        Ok(())
 +    }
 +
@@ -344,6 +357,7 @@ index ff317bc..d350445 100644
 +                        self.device_mut(&device.sku, &device.id)
 +                            .await
 +                            .set_active_scene(Some(scene));
++                        self.notify_scene_applied(device, scene, "lan").await;
 +                    }
 +                    Err(err) => log::warn!(
 +                        "Used LAN API to set {device} to scene {scene}, but the \
@@ -365,21 +379,75 @@ index ff317bc..d350445 100644
              if let Some(client) = self.get_platform_client().await {
                  if let Some(info) = &device.http_device_info {
                      log::info!("Using Platform API to set {device} to scene {scene}");
-@@ -665,13 +799,7 @@ impl State {
+@@ -659,22 +807,62 @@ impl State {
+                     self.device_mut(&device.sku, &device.id)
+                         .await
+                         .set_active_scene(Some(scene));
++                    self.notify_scene_applied(device, scene, "platform").await;
+                     return Ok(());
+                 }
+             }
          }
  
          if let Some(lan_dev) = &device.lan_device {
 -            log::info!("Using LAN API to set {device} to scene {scene}");
 -            lan_dev.set_scene_by_name(scene).await?;
--
++            return self.lan_set_scene(device, lan_dev, scene).await;
++        }
+ 
 -            self.device_mut(&device.sku, &device.id)
--                .await
++        anyhow::bail!("Unable to set scene for {device}");
++    }
++
++    /// Tells Home Assistant right away that a scene was recorded as active:
++    /// the device answered after the LAN scene packet (`via` = "lan"), or
++    /// Govee accepted the Platform API request (`via` = "platform"; Govee
++    /// applies it on the device on its own).
++    ///
++    /// Publishes the light state, so that `effect` shows the scene without
++    /// waiting for the next periodic poll (up to about 30 seconds, or the
++    /// next Platform API poll for devices without LAN polling), and an event
++    /// `{"scene": ..., "via": ...}` (not retained) on
++    /// `gv2mqtt/<id>/scene-applied`. The light state alone is not a reliable
++    /// signal: while the light was off it is published as just "OFF", and a
++    /// later poll may clear the scene when the reported colour changes.
++    /// Publishing failures are only logged: the scene itself was applied.
++    ///
++    /// The event is published first and the light state in the background:
++    /// building the light state may refresh the device's scene list from
++    /// Govee's cloud, which must not hold up the caller, who still holds
++    /// the device's control permit.
++    async fn notify_scene_applied(self: &Arc<Self>, device: &Device, scene: &str, via: &str) {
++        if let Some(hass) = self.get_hass_client().await {
++            let topic = format!("gv2mqtt/{}/scene-applied", topic_safe_id(device));
++            if let Err(err) = hass
++                .publish_obj(&topic, serde_json::json!({"scene": scene, "via": via}))
+                 .await
 -                .set_active_scene(Some(scene));
 -            return Ok(());
-+            return self.lan_set_scene(device, lan_dev, scene).await;
++            {
++                log::warn!(
++                    "Applied scene {scene} to {device}, but could not publish {topic}: {err:#}"
++                );
++            }
          }
++        self.spawn_notify_of_state_change(device);
++    }
  
-         anyhow::bail!("Unable to set scene for {device}");
+-        anyhow::bail!("Unable to set scene for {device}");
++    /// Publishes the device's state in a background task; failures are
++    /// only logged.
++    fn spawn_notify_of_state_change(self: &Arc<Self>, device: &Device) {
++        let state = self.clone();
++        let device_id = device.id.to_string();
++        tokio::spawn(async move {
++            if let Err(err) = state.notify_of_state_change(&device_id).await {
++                log::warn!("Could not report the state of {device_id}: {err:#}");
++            }
++        });
+     }
+ 
+     // Take care not to call this while you hold a mutable device
 diff --git a/src/undoc_api.rs b/src/undoc_api.rs
 index d87905d..2f470dd 100644
 --- a/src/undoc_api.rs

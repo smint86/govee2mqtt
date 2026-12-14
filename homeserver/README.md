@@ -5,7 +5,7 @@ Fork von [wez/govee2mqtt](https://github.com/wez/govee2mqtt) mit einem einzigen 
 Govee-Cloud (seit PATCH-STAND 3, Christians Entscheidung 4.12.2026 „nur lokal“): Ein Cloud-Rückfall kam Sekunden
 später an, überschrieb beim schnellen Umschalten die neue Wahl und hielt alle folgenden Befehle auf. Klappt das Senden
 per LAN nicht, gibt es einen Fehler. Die Cloud (Platform API) nimmt nur, was es lokal nicht gibt: DIY-Szenen,
-Momentaufnahmen, Musikmodi. Sunrise (Code 0) geht seit Stand 3 ebenfalls lokal. Upstream geht mit einem API-Schlüssel jede Szene über
+Momentaufnahmen, Musikmodi. Sunrise (Code 0) geht seit Stand 3 ebenfalls lokal. Seit Stand 4 (14.12.2026, Christians Wunsch „echtes angekommen“ für Online-Szenen) meldet govee2mqtt eine gesetzte Szene sofort an Home Assistant: Lichtzustand und das Ereignis `gv2mqtt/<id>/scene-applied` (`{"scene", "via": "lan"|"platform"}`); Quelle Branch `szene-melden` (auf `lan-first`, nicht Teil von #754). Upstream geht mit einem API-Schlüssel jede Szene über
 die Cloud ([wez/govee2mqtt#753](https://github.com/wez/govee2mqtt/issues/753)). Ohne die Einstellung verhält
 sich das Image wie Upstream; sie ist Pflicht, weil manche Modelle Szenen per LAN falsch abspielen (#353, #354).
 
