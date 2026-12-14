@@ -671,6 +671,19 @@ impl State {
         self.device_mut(&device.sku, &device.id)
             .await
             .set_active_scene(Some(scene));
+        // The LAN API does not acknowledge scene packets: only report the
+        // scene as applied when the device answers afterwards.
+        match self.lan_device_answers(lan_dev).await {
+            Ok(()) => self.notify_scene_applied(device, scene, "lan").await,
+            Err(err) => {
+                log::warn!(
+                    "Used LAN API to set {device} to scene {scene}, but the \
+                     device did not answer afterwards, so the scene may not \
+                     have been applied: {err:#}"
+                );
+                self.spawn_notify_of_state_change(device);
+            }
+        }
         Ok(())
     }
 
@@ -769,6 +782,7 @@ impl State {
                         self.device_mut(&device.sku, &device.id)
                             .await
                             .set_active_scene(Some(scene));
+                        self.notify_scene_applied(device, scene, "lan").await;
                     }
                     Err(err) => log::warn!(
                         "Used LAN API to set {device} to scene {scene}, but the \
@@ -793,6 +807,7 @@ impl State {
                     self.device_mut(&device.sku, &device.id)
                         .await
                         .set_active_scene(Some(scene));
+                    self.notify_scene_applied(device, scene, "platform").await;
                     return Ok(());
                 }
             }
@@ -803,6 +818,51 @@ impl State {
         }
 
         anyhow::bail!("Unable to set scene for {device}");
+    }
+
+    /// Tells Home Assistant right away that a scene was recorded as active:
+    /// the device answered after the LAN scene packet (`via` = "lan"), or
+    /// Govee accepted the Platform API request (`via` = "platform"; Govee
+    /// applies it on the device on its own).
+    ///
+    /// Publishes the light state, so that `effect` shows the scene without
+    /// waiting for the next periodic poll (up to about 30 seconds, or the
+    /// next Platform API poll for devices without LAN polling), and an event
+    /// `{"scene": ..., "via": ...}` (not retained) on
+    /// `gv2mqtt/<id>/scene-applied`. The light state alone is not a reliable
+    /// signal: while the light was off it is published as just "OFF", and a
+    /// later poll may clear the scene when the reported colour changes.
+    /// Publishing failures are only logged: the scene itself was applied.
+    ///
+    /// The event is published first and the light state in the background:
+    /// building the light state may refresh the device's scene list from
+    /// Govee's cloud, which must not hold up the caller, who still holds
+    /// the device's control permit.
+    async fn notify_scene_applied(self: &Arc<Self>, device: &Device, scene: &str, via: &str) {
+        if let Some(hass) = self.get_hass_client().await {
+            let topic = format!("gv2mqtt/{}/scene-applied", topic_safe_id(device));
+            if let Err(err) = hass
+                .publish_obj(&topic, serde_json::json!({"scene": scene, "via": via}))
+                .await
+            {
+                log::warn!(
+                    "Applied scene {scene} to {device}, but could not publish {topic}: {err:#}"
+                );
+            }
+        }
+        self.spawn_notify_of_state_change(device);
+    }
+
+    /// Publishes the device's state in a background task; failures are
+    /// only logged.
+    fn spawn_notify_of_state_change(self: &Arc<Self>, device: &Device) {
+        let state = self.clone();
+        let device_id = device.id.to_string();
+        tokio::spawn(async move {
+            if let Err(err) = state.notify_of_state_change(&device_id).await {
+                log::warn!("Could not report the state of {device_id}: {err:#}");
+            }
+        });
     }
 
     // Take care not to call this while you hold a mutable device
